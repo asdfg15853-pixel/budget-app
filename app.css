@@ -159,6 +159,10 @@ button.row:active { background: var(--fill); }
 .add .namerow .name { flex: 1; min-width: 0; margin-bottom: 0; }
 .toggle-pill.monthly { padding: 0 12px; font-size: 14px; }
 .toggle-pill.monthly.on { background: var(--blue); color: #fff; }
+.add .varrow { display: flex; gap: 10px; align-items: center; margin: -2px 0 10px; }
+.add .varrow .caption { font-size: 12px; line-height: 1.35; }
+.toggle-pill.var.on { background: var(--orange-soft, rgba(255,149,0,.16)); color: var(--orange); }
+.chip.alt { opacity: .78; }
 .pad-keys { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: auto; }
 .pad-keys button { height: 52px; border-radius: 12px; background: var(--card); font-size: 24px; font-weight: 500; box-shadow: var(--shadow); }
 .pad-keys button:active { background: var(--fill2); }

@@ -625,6 +625,7 @@ function norm_(s) {
 //  규칙 자체를 바꾸려면 가맹점 규칙 탭에서 고치면 돼요.)
 const FIXED_FLAG_COL = 8;   // 가계부 H열 '고정 등록' 체크칸
 const FIXED_ROWS = 50;      // 고정지출 표 2~51행
+const FIXED_VAR_COL = 12;   // 고정지출 L열 '금액 변동' 체크칸 (보험·관리비처럼 매달 금액이 다른 항목)
 
 function onEdit(e) {
   try {
@@ -1024,7 +1025,8 @@ function appAdd_(b) {
   const row = [appSerial_(b.d), b.c || '', String(b.n || '').trim(), amt, b.p || '',
                b.rc ? true : '', String(b.m || '').trim() || '앱 입력'];
   const at = appendLedger_(ss, row);
-  return { ok: true, row: at, message: (b.c || '미분류') + ' ' + won_(amt) + ' 저장했어요' };
+  const learned = learnVarFixed_(ss, row[2], amt, row[0]);
+  return { ok: true, row: at, message: (b.c || '미분류') + ' ' + won_(amt) + ' 저장했어요' + (learned ? ' · 다음 달 예상 금액도 바꿨어요' : '') };
 }
 
 function appUpdate_(b) {
@@ -1047,6 +1049,7 @@ function appUpdate_(b) {
   ];
   if (!isFinite(Number(nv[3])) || Number(nv[3]) === 0) throw new Error('금액이 맞지 않아요');
   sh.getRange(Number(b.r), 1, 1, 7).setValues([nv]);
+  if (f.a !== undefined || f.n !== undefined) learnVarFixed_(ss, nv[2], nv[3], nv[0]);
   // 고정 등록(H열)된 줄의 이름·카테고리를 바꾸면 고정지출 표도 따라가요 (안 그러면 자동 줄이 한 번 더 생겨요)
   if (v[FIXED_FLAG_COL - 1] === true && (String(nv[2]).trim() !== String(v[2]).trim() || nv[1] !== v[1])) {
     syncFixedName_(ss, v[2], nv[2], nv[1] !== v[1] ? nv[1] : '');
@@ -1073,7 +1076,13 @@ function appFixed_(b) {
   v[FIXED_FLAG_COL - 1] = on;
   const msg = toggleFixed_(ss, sh, Number(b.r), v);
   const now = sh.getRange(Number(b.r), FIXED_FLAG_COL).getValue() === true;
-  return { ok: true, on: now, message: msg || (on ? '고정지출에 넣었어요' : '고정 등록을 풀었어요') };
+  if (now && b.v !== undefined) {                                         // 금액 변동 표시
+    const fx = ss.getSheetByName(FIXED_SHEET), name = String(v[2] || '').trim();
+    const rows = fx.getRange(2, 1, FIXED_ROWS, 7).getValues(), cur = appCurYm_(ss);
+    const i = rows.findIndex(x => String(x[0]).trim() === name && !(appYm_(ss, x[6]) && appYm_(ss, x[6]) < cur));
+    if (i >= 0) fx.getRange(i + 2, FIXED_VAR_COL).setValue(!!b.v);
+  }
+  return { ok: true, on: now, message: (msg || (on ? '고정지출에 넣었어요' : '고정 등록을 풀었어요')) + (now && b.v ? ' · 금액은 매달 확인할게요' : '') };
 }
 
 
@@ -1127,6 +1136,7 @@ function appFixedList_(ss) {
   if (!sh) return [];
   const v = sh.getRange(2, 1, FIXED_ROWS, 8).getValues();
   const st = sh.getRange(2, 9, FIXED_ROWS, 1).getDisplayValues();     // I열 '이번 달' (예정 11/25, ✓ 11/1 반영 …)
+  const vr = sh.getRange(2, FIXED_VAR_COL, FIXED_ROWS, 1).getValues();  // L열 금액 변동
   const kind = {};
   appCats_(ss).forEach(c => { kind[c.name] = c.kind; });
   const cur = appCurYm_(ss);
@@ -1137,7 +1147,8 @@ function appFixedList_(ss) {
     const e = appYm_(ss, r[6]);
     if (e && e < cur) return;                                             // 지난달까지 끝난 줄은 숨겨요
     out.push({ i: i + 2, n: n, c: String(r[1] || ''), a: Number(r[2]) || 0, p: String(r[3] || ''), d: Number(r[4]) || 0,
-               s: appYm_(ss, r[5]), e: e, stop: r[7] === true, k: kind[r[1]] || '', st: String(st[i][0] || '') });
+               s: appYm_(ss, r[5]), e: e, stop: r[7] === true, k: kind[r[1]] || '', st: String(st[i][0] || ''),
+               v: vr[i][0] === true });
   });
   out.sort((p, q) => (p.k === q.k ? p.d - q.d : p.k === '지출' ? -1 : q.k === '지출' ? 1 : 0));
   return out;
@@ -1215,10 +1226,14 @@ function appFixedSave_(b) {
   const old = { n: String(r[0]).trim(), c: String(r[1] || ''), a: Number(r[2]) || 0, p: String(r[3] || ''), d: Number(r[4]) || 0 };
   const f = appFixedCheck_(ss, Object.assign({}, old, b.f || {}));
   f.stop = r[7] === true;
+  const oldVar = sh.getRange(t, FIXED_VAR_COL).getValue() === true;
+  const isVar = b.f && b.f.v !== undefined ? !!b.f.v : oldVar;
+  if (isVar !== oldVar) sh.getRange(t, FIXED_VAR_COL).setValue(isVar);
   const v = sh.getRange(2, 1, FIXED_ROWS, 7).getValues();
   if (f.n !== old.n && appFixedDup_(ss, v, f.n, t) >= 0) throw new Error('같은 이름이 이미 고정비에 있어요: ' + f.n);
   const cur = appCurYm_(ss), start = appYm_(ss, r[5]), end = appYm_(ss, r[6]);
-  if ((f.a !== old.a || f.d !== old.d) && start && start < cur && !end) {
+  // 금액 변동 항목은 금액이 예상치라 그 자리에서 바꿔요 (실제로 낸 달은 가계부 값이 쓰여서 지난 기록은 안 바뀌어요)
+  if (!isVar && (f.a !== old.a || f.d !== old.d) && start && start < cur && !end) {
     // 지난달까지는 옛 금액·결제일 그대로 남기고, 이번 달부터 새 줄로 이어 가요
     const nt = appFixedWrite_(ss, sh, v, f, cur, '앱에서 금액·결제일 변경');
     sh.getRange(t, 7).setValue(appYmSerial_(appYmShift_(cur, -1)));
@@ -1226,7 +1241,27 @@ function appFixedSave_(b) {
     return { ok: true, i: nt, message: '이번 달부터 바뀐 값으로 들어가요 (지난 기록은 그대로)' };
   }
   sh.getRange(t, 1, 1, 5).setValues([[f.n, f.c, f.a, f.p, f.d]]);
-  return { ok: true, i: t, message: '고쳤어요' };
+  const msg = isVar !== oldVar ? (isVar ? '금액 변동으로 바꿨어요 · 매달 실제 금액을 확인해 달라고 할게요' : '금액 고정으로 바꿨어요') : '고쳤어요';
+  return { ok: true, i: t, message: msg };
+}
+
+// 금액 변동 고정비: 실제 금액이 들어오면 그 금액을 다음 달 예상 금액으로 써요
+function learnVarFixed_(ss, name, amount, dateSerial) {
+  name = String(name || '').trim();
+  const a = Math.abs(Number(amount) || 0);
+  if (!name || !a) return '';
+  const ymd = ymdOf_(ss, dateSerial);
+  if (!ymd) return '';
+  const cur = appCurYm_(ss), ym = ymd.y + '-' + ('0' + ymd.m).slice(-2);
+  if (ym < appYmShift_(cur, -1)) return '';                                // 지난달·이번 달 실제 금액만 배워요
+  const fx = ss.getSheetByName(FIXED_SHEET);
+  if (!fx) return '';
+  const rows = fx.getRange(2, 1, FIXED_ROWS, FIXED_VAR_COL).getValues();
+  const i = rows.findIndex(x => String(x[0]).trim() === name && x[FIXED_VAR_COL - 1] === true &&
+                               !(appYm_(ss, x[6]) && appYm_(ss, x[6]) < cur));
+  if (i < 0 || Number(rows[i][2]) === a) return '';
+  fx.getRange(i + 2, 3).setValue(a);
+  return name;
 }
 
 // hard=false: 해지 (종료월만 적어서 지난 기록은 남김) / hard=true: 기록까지 지우기

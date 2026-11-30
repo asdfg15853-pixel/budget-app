@@ -6,7 +6,7 @@
 
 const API = 'https://script.google.com/macros/s/AKfycbwK4qetpriYFGnhtJaVvmnH-7PoPrEM-XS-oGAq5Ri3r93KnwrSnognlYIMh7LAwhD8/exec';
 const SHEET_URL = 'https://docs.google.com/spreadsheets/d/1opK41aXB8vl_7LGYoYTdYdV5QQHiGS3nxYsvmYzDAcQ/edit';
-const VERSION = '1.2.0';
+const VERSION = '1.3.0';
 
 const CAT_ICON = {
   '주거': '🏠', '정기결제': '🔁', '식비': '🍚', '생활·쇼핑': '🛍️', '교통': '🚇', '건강·운동': '💪', '취미·배움': '🎨',
@@ -76,7 +76,7 @@ const S = {
 };
 function resetAdd(keepDate) {
   const keep = keepDate && S.add;
-  S.add = { kind: '지출', cat: '', amt: '', name: '', pay: store.get('lastPay', '네이버 현대카드'), rc: false, monthly: false,
+  S.add = { kind: '지출', cat: '', amt: '', name: '', pay: store.get('lastPay', '네이버 현대카드'), rc: false, monthly: false, varAmt: false,
             date: keep ? S.add.date : today() };
 }
 
@@ -312,6 +312,10 @@ function viewAdd() {
   name.addEventListener('input', () => { A.name = name.value; saveBtn.disabled = !canSave(); });
   name.addEventListener('keydown', e => { if (e.key === 'Enter') name.blur(); });
   // 매달 나가는 돈 토글: 켜면 카테고리가 정기결제로 (주거·이자비용 같은 고정 카테고리는 그대로)
+  const varBtn = isFx && S.boot.fixed && S.boot.fixed.some(f => f.v !== undefined)
+    ? h('button', { class: 'toggle-pill var' + (A.varAmt ? ' on' : ''), onclick: () => { A.varAmt = !A.varAmt; render(); } },
+        A.varAmt ? '금액 매달 다름 ✓' : '금액 매달 다름')
+    : null;
   const monthlyBtn = A.kind === '지출'
     ? h('button', { class: 'toggle-pill monthly' + (isFx ? ' on' : ''), 'aria-pressed': isFx ? 'true' : 'false',
         onclick: () => { A.monthly = !A.monthly; if (A.monthly && !isFixedCat(A.cat)) A.cat = '정기결제'; render(); } },
@@ -364,6 +368,7 @@ function viewAdd() {
 
   async function save() {
     const monthly = isFx;
+    const varAmt = monthly && A.varAmt;
     const item = { d: A.date, c: monthly && !isFixedCat(A.cat) ? '정기결제' : A.cat, n: A.name.trim(), a: Number(A.amt), p: A.pay,
                    rc: A.rc && A.pay === '현금' };
     saveBtn.disabled = true;
@@ -374,7 +379,7 @@ function viewAdd() {
       savedRow = r;
       let msg = item.c + ' ' + won(item.a) + ' 저장했어요';
       if (monthly) {
-        try { const fj = await api('app_fixed', { r, check: { d: item.d, a: item.a }, on: true }); msg = fj.message || msg; }
+        try { const fj = await api('app_fixed', { r, check: { d: item.d, a: item.a }, on: true, v: !!varAmt }); msg = fj.message || msg; }
         catch (e) { msg = '저장은 했는데 매달 등록은 못 했어요: ' + e.message; }
       }
       toast(msg, {
@@ -417,6 +422,7 @@ function viewAdd() {
     cats,
     h('div', { class: 'opts' }, paySeg, rcBtn),
     h('div', { class: 'namerow' }, name, monthlyBtn),
+    varBtn ? h('div', { class: 'varrow' }, varBtn, h('span', { class: 'caption' }, '보험·관리비처럼 금액이 바뀌면 켜 두세요. 매달 실제 금액을 확인하라고 띄워 드려요.')) : null,
     keys,
     saveBtn,
     box.length ? h('div', { class: 'outbox' }, '보내지 못한 입력 ' + box.length + '건 · 연결되면 자동으로 보내요') : null
@@ -508,19 +514,25 @@ function viewLedger() {
       h('div', null, h('div', { class: 'lbl' }, '저축률'), h('div', { class: 'v' }, pct(st.rate))))));
   if (S.busy.boot) out.push(h('div', { class: 'stale' }, h('span', { class: 'spin' }), '새로 불러오는 중'));
 
-  // 확인할 결제
+  // 확인할 결제 (미분류 줄 + 금액 변동 고정비의 실제 금액 확인)
   const pend = (S.boot && S.boot.pending) || [];
+  const varDue = ym === today().slice(0, 7) ? varToConfirm() : [];
+  if (pend.length || varDue.length) {
+    out.push(h('div', { class: 'section-title' }, '확인할 결제 ' + (pend.length + varDue.length) + '건'));
+    if (varDue.length) out.push(h('div', { class: 'list pend', style: { marginBottom: pend.length ? '8px' : '0' } }, varDue.map(varCard)));
+  }
   if (pend.length) {
-    out.push(h('div', { class: 'section-title' }, '확인할 결제 ' + pend.length + '건'));
-    out.push(h('div', { class: 'list pend' }, pend.map(p => h('div', { class: 'row' },
+    const outCats = catsOf('지출').concat(catsOf('수입'), catsOf('이체'));
+    const inCats = catsOf('수입').concat(catsOf('이체'), catsOf('지출'));     // 입금은 수입 칩부터
+    out.push(h('div', { class: 'list pend' }, pend.map(p => { const allCats = /^입금/.test(p.m || '') ? inCats : outCats; return h('div', { class: 'row' },
       h('div', { class: 'top-line' },
         h('div', { class: 'main' },
           h('div', { class: 't1' }, p.n || '(내용 없음)', p.pg ? h('span', { class: 'badge y' }, '결제대행') : null),
           h('div', { class: 't2' }, dayLabel(p.d), ' · ', PAY_SHORT[p.p] || p.p, p.guess ? ' · 추측: ' + p.guess : '')),
         h('div', { class: 'end amt' }, won(p.a))),
-      h('div', { class: 'chips scroll' }, catsOf('지출').map(c =>
-        h('button', { class: 'chip sm' + (p.guess === c.name ? ' on' : ''), onclick: () => classify(p, c.name) },
-          (CAT_ICON[c.name] || '') + ' ' + c.name)))))));
+      h('div', { class: 'chips scroll' }, (p.guess ? allCats.filter(c => c.name === p.guess) : []).concat(allCats.filter(c => c.name !== p.guess)).map(c =>
+        h('button', { class: 'chip sm' + (p.guess === c.name ? ' on' : '') + (c.kind !== '지출' ? ' alt' : ''), onclick: () => classify(p, c.name) },
+          (CAT_ICON[c.name] || '') + ' ' + c.name)))); })));
   }
 
   // 현대카드
@@ -604,15 +616,59 @@ function fixedState(f) {
   if (/가계부 값/.test(s)) return '이번 달은 직접 적음';
   return s;
 }
+/* 금액 변동 고정비: 이번 달 자동 줄이 예상 금액으로 들어가 있고(✓ 반영), 아직 실제 금액을 안 넣은 것 */
+function varToConfirm() {
+  return ((S.boot && S.boot.fixed) || []).filter(f => f.v && f.k === '지출' && !f.stop && /반영/.test(f.st || ''));
+}
+function fixedDueDate(f) {
+  const m = String(f.st || '').match(/(\d+)\/(\d+)/);
+  const y = today().slice(0, 4);
+  return m ? y + '-' + ('0' + m[1]).slice(-2) + '-' + ('0' + m[2]).slice(-2) : today();
+}
+function varCard(f) {
+  const d = fixedDueDate(f);
+  return h('div', { class: 'row' },
+    h('div', { class: 'top-line' },
+      h('div', { class: 'main' },
+        h('div', { class: 't1' }, f.n, h('span', { class: 'badge y' }, '금액 확인')),
+        h('div', { class: 't2' }, dayLabel(d), ' · ', PAY_SHORT[f.p] || f.p, ' · 예상 금액으로 들어가 있어요')),
+      h('div', { class: 'end amt' }, '약 ' + won(f.a))),
+    h('div', { class: 'chips' },
+      h('button', { class: 'chip sm on', onclick: () => confirmVar(f) }, '실제 금액 넣기'),
+      h('button', { class: 'chip sm', onclick: () => confirmVar(f, f.a) }, '예상 금액이 맞아요')));
+}
+// 실제 금액을 같은 이름으로 넣으면 그 달은 그 값이 쓰이고, 다음 달 예상 금액도 그걸로 바뀌어요
+function confirmVar(f, same) {
+  const d = fixedDueDate(f);
+  const go = async (a) => {
+    const j = await api('app_add', { d, c: f.c, n: f.n, a, p: f.p, m: '실제 금액 확인' });
+    toast(f.n + ' ' + won(a) + ' · ' + (a === f.a ? '확인했어요' : '실제 금액으로 바꿨어요'));
+    refreshQuiet();
+    return j;
+  };
+  if (same) { go(same).catch(e => toast(e.message)); return; }
+  let v = String(f.a);
+  const inp = h('input', { type: 'text', inputmode: 'numeric', value: Number(v).toLocaleString('ko-KR') });
+  inp.addEventListener('input', () => { v = inp.value.replace(/[^\d]/g, ''); inp.value = v ? Number(v).toLocaleString('ko-KR') : ''; });
+  openSheet({
+    title: f.n, right: '저장',
+    onRight: async () => { if (!(Number(v) > 0)) throw new Error('금액을 넣어 주세요'); await go(Number(v)); },
+    body: h('div', null,
+      h('div', { class: 'list' }, field('이번 달 실제 금액', inp)),
+      h('div', { class: 'help' }, dayLabel(d) + ' 결제분이에요. 저장하면 이번 달은 이 금액으로 잡히고, 다음 달 예상 금액도 이걸로 바뀌어요.'))
+  });
+  setTimeout(() => { inp.focus(); inp.select && inp.select(); }, 320);
+}
+
 function fixedRow(f) {
   const inc = f.k === '수입';
   const ended = !!f.e;
   return h('button', { class: 'row ind' + (ended || f.stop ? ' ro' : ''), onclick: () => editFixed(f) },
     h('div', { class: 'ico' }, CAT_ICON[f.c] || '🔁'),
     h('div', { class: 'main' },
-      h('div', { class: 't1' }, f.n, ended ? h('span', { class: 'badge' }, '해지 · 이번 달까지') : null),
+      h('div', { class: 't1' }, f.n, f.v ? h('span', { class: 'badge y' }, '금액 변동') : null, ended ? h('span', { class: 'badge' }, '해지 · 이번 달까지') : null),
       h('div', { class: 't2' }, [PAY_SHORT[f.p] || f.p, fixedState(f) || '매월 ' + f.d + '일'].filter(Boolean).join(' · '))),
-    h('div', { class: 'end amt' + (inc ? ' inc' : '') }, (inc ? '+' : '') + won(f.a)));
+    h('div', { class: 'end amt' + (inc ? ' inc' : '') }, (f.v ? '약 ' : '') + (inc ? '+' : '') + won(f.a)));
 }
 function fixedSection() {
   const all = S.boot.fixed || [];
@@ -648,6 +704,8 @@ function editFixed(f) {
   const pay = h('select', null, (S.boot.pays || []).map(p => h('option', { value: p.name, selected: p.name === E.p ? true : null }, PAY_SHORT[p.name] || p.name)));
   pay.addEventListener('change', () => E.p = pay.value);
   const check = { n: f.n };
+  E.v = !!f.v;
+  const varSw = f.v === undefined ? null : sw(E.v, on => { E.v = on; });
 
   const { close } = openSheet({
     title: inc ? '매달 들어오는 돈' : '고정비', right: '저장',
@@ -658,6 +716,7 @@ function editFixed(f) {
       if (Number(E.a) !== f.a) ch.a = Number(E.a);
       if (E.d !== f.d) ch.d = E.d;
       if (E.p !== f.p) ch.p = E.p;
+      if (varSw && E.v !== !!f.v) ch.v = E.v;
       if (!Object.keys(ch).length) return;
       const j = await api('app_fixed_save', { i: f.i, check, f: ch });
       toast(j.message);
@@ -666,9 +725,11 @@ function editFixed(f) {
     body: h('div', null,
       h('div', { class: 'card pad' }, catBox),
       h('div', { class: 'list', style: { marginTop: '12px' } },
-        field('이름', name), field('금액', amt), field('매월 결제일', day), field('결제수단', pay)),
+        field(f.v ? '예상 금액' : '금액', amt), field('매월 결제일', day), field('결제수단', pay)),
+      varSw ? h('div', { class: 'list', style: { marginTop: '12px' } }, field('금액이 매달 달라요', varSw.el)) : null,
       h('div', { class: 'help' }, f.s ? f.s.slice(0, 4) + '년 ' + Number(f.s.slice(5, 7)) + '월부터 매달 자동으로 채우는 중이에요. ' : '',
-        '금액이나 결제일을 바꾸면 이번 달부터 새 값이 들어가고, 지난달까지 기록은 그대로 남아요.'),
+        varSw ? '보험·관리비·통신비처럼 금액이 바뀌면 \'금액이 매달 달라요\'를 켜 두세요. 결제일에 예상 금액으로 먼저 잡고, 가계부 탭 맨 위에 실제 금액을 확인하라고 띄워요. 실제 금액을 넣으면 다음 달 예상 금액도 따라 바뀌어요.'
+              : '금액이나 결제일을 바꾸면 이번 달부터 새 값이 들어가고, 지난달까지 기록은 그대로 남아요.'),
       f.e
         ? h('button', { class: 'add-btn', onclick: async () => {
             try { const j = await api('app_fixed_end', { i: f.i, check, undo: true }); close(); toast(j.message); refreshQuiet(); }
