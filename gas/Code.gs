@@ -1055,7 +1055,11 @@ function appUpdate_(b) {
     syncFixedName_(ss, v[2], nv[2], nv[1] !== v[1] ? nv[1] : '');
   }
   // 문자로 들어온 '확인 필요' 줄의 카테고리를 고르면 시트에서 고를 때처럼 규칙을 배워요
-  if (f.c && f.c !== oldCat && f.m === undefined) confirmRow_(ss, sh, Number(b.r), String(nv[2]), f.c, memo);
+  // 카테고리를 고르면(같은 카테고리를 다시 골라도) '확인 필요' 표시를 지워서 확인할 결제 목록에서 빠지게 해요
+  if (f.c && f.m === undefined) {
+    if (memo.indexOf('문자 자동') === 0) confirmRow_(ss, sh, Number(b.r), String(nv[2]), f.c, memo);
+    else if (memo.indexOf('확인 필요') >= 0) sh.getRange(Number(b.r), 7).setValue(memo.replace(/\s*\(확인 필요\)|\s*·?\s*확인 필요/g, '').trim());
+  }
   return { ok: true, message: '고쳤어요' };
 }
 
