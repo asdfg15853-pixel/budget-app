@@ -3,7 +3,7 @@
 import pathlib
 d = pathlib.Path(__file__).parent
 css = (d / 'app.css').read_text(encoding='utf-8')
-js = '\n'.join((d / f).read_text(encoding='utf-8') for f in ['backend.js', 'ana.js', 'ui.js'])
+js = '\n'.join((d / f).read_text(encoding='utf-8') for f in ['backend.js', 'ledgerdb.js', 'ana.js', 'ui.js'])
 icon = (d / 'icon192.b64').read_text().strip()
 TAB = '<button data-tab="{k}" role="tab" aria-label="{l}"><svg viewBox="0 0 24 24" aria-hidden="true">{svg}</svg><span>{l}</span></button>'
 tabs = ''.join(TAB.format(k=k, l=l, svg=svg) for k, l, svg in [

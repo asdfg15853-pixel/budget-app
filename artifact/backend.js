@@ -95,7 +95,8 @@ const SB = (() => {
     });
     (p.namedRanges || []).forEach(n => {
       const r = n.range || {};
-      m.named[n.name] = { sheet: m.byId[r.sheetId || 0], r: (r.startRowIndex || 0) + 1, c: (r.startColumnIndex || 0) + 1 };
+      m.named[n.name] = { sheet: m.byId[r.sheetId || 0], r: (r.startRowIndex || 0) + 1, c: (r.startColumnIndex || 0) + 1,
+                          r2: r.endRowIndex || (r.startRowIndex || 0) + 1, c2: r.endColumnIndex || (r.startColumnIndex || 0) + 1 };
     });
     if (!m.sheets[T.led]) throw fail('시트에서 \'가계부\' 탭을 찾지 못했어요');
     meta = m;
@@ -801,6 +802,79 @@ const SB = (() => {
 
   function reset() { meta = null; raw = null; rawAt = 0; }
 
-  return { run, setTransport, reset, SID, _t: { serialOf, ymdOf, ymOf, ymShift, kindOf, tintOf, hex, A1, colA, colNum } };
+  /* ── 앱 저장소 ↔ 시트 ──
+   * 가계부는 이제 앱 저장소가 원본이에요. 처음 한 번 시트에서 가져오고, 그 뒤로는 앱의 내용을 시트로 그대로 옮겨 적어요
+   * (대시보드 수식이 가계부·고정지출 탭을 읽으니까요). */
+  async function readNamed(names) {
+    await ensureMeta();
+    const nm = meta.named, have = names.filter(k => nm[k] && nm[k].sheet);
+    if (!have.length) return {};
+    const g = await grid(have.map(k => ({ t: nm[k].sheet, r1: nm[k].r, c1: nm[k].c, r2: nm[k].r, c2: nm[k].c })));
+    const out = {};
+    have.forEach((k, i) => { out[k] = ev(((g[i] || [])[0] || [])[0]); });
+    return out;
+  }
+  async function readForImport() {
+    const R = await readCore(true);
+    const n = R.led.length;
+    const nm = meta.named;
+    const ranges = [{ t: T.led, r1: 2, c1: 6, r2: Math.max(2, n + 1), c2: 6 }];
+    const hol = nm.HOLIDAYS && nm.HOLIDAYS.sheet ? { t: nm.HOLIDAYS.sheet, r1: nm.HOLIDAYS.r, c1: nm.HOLIDAYS.c, r2: nm.HOLIDAYS.r2, c2: nm.HOLIDAYS.c } : null;
+    if (hol) ranges.push(hol);
+    const g = await grid(ranges);
+    const rc = vals(g[0]);
+    const led = R.led.map((r, i) => { const x = r.slice(); x[5] = ((rc[i] || [])[0]) === true; return x; });
+    const holidays = hol ? vals(g[1]).map(r => ymdOf(r[0])).filter(Boolean) : [];
+    const card = await readNamed(['CARD_CUTDAY', 'CARD_CUTOFF']);
+    return { led, fx: R.fx, cats: R.cats, pays: R.pays, named: Object.assign({}, R.named, card), holidays };
+  }
+  // 앱 저장소 내용을 가계부·고정지출 탭과 생활비 예산 칸에 그대로 적어요
+  async function mirror(d) {
+    await ensureMeta();
+    const txs = d.tx.filter(t => /^\d{4}-\d{2}-\d{2}$/.test(String(t.d || '')))
+      .sort((p, q) => (p.d < q.d ? -1 : p.d > q.d ? 1 : (Number(p.o) || 0) - (Number(q.o) || 0)));
+    const rows = txs.map(t => [serialOf(t.d), t.c || '', t.n || '', Number(t.a) || 0, t.p || '', t.rc === true, t.m || '', t.ff === true]);
+    let n = rowsOf(T.led);
+    const [g] = await grid([{ t: T.led, r1: 2, c1: 1, r2: n, c2: 1 }]);
+    let last = 0;
+    for (let i = g.length - 1; i >= 0; i--) { if (!empty(ev(g[i][0]))) { last = i + 1; break; } }
+    // 앱 쪽이 갑자기 훨씬 적으면 뭔가 잘못된 거라 시트를 지우지 않고 멈춰요 (시트가 백업이에요)
+    if (last >= 10 && rows.length < last * 0.7 && !d.force) {
+      throw fail('앱의 가계부가 시트보다 많이 적어서(' + rows.length + '건 / 시트 ' + last + '건) 시트 반영을 멈췄어요');
+    }
+    if (rows.length + 1 > n) {
+      await batch([{ appendDimension: { sheetId: sheetId(T.led), dimension: 'ROWS', length: rows.length + 1 - n + 200 } }]);
+      meta.sheets[T.led].rows = n = rows.length + 201;
+    }
+    if (rows.length) await put(T.led, 2, 1, rows);
+    if (last > rows.length) {
+      const blanks = [];
+      for (let i = rows.length; i < last; i++) blanks.push(['', '', '', '', '', false, '', false]);
+      await put(T.led, rows.length + 2, 1, blanks);
+    }
+    const fx = d.fixed.slice().sort((p, q) => (Number(p.o) || 0) - (Number(q.o) || 0));
+    if (fx.length > FIXED_ROWS) throw fail('고정비가 ' + FIXED_ROWS + '개를 넘어서 시트에 다 못 적어요');
+    const A = [], J = [];
+    for (let i = 0; i < FIXED_ROWS; i++) {
+      const f = fx[i];
+      if (f) {
+        A.push([f.n || '', f.c || '', typeof f.a === 'number' ? f.a : (Number(f.a) || ''), f.p || '', Number(f.d) || '', f.s ? ymSerial(f.s) : '', f.e ? ymSerial(f.e) : '', f.stop === true]);
+        J.push([f.memo || '', f.kw || '', f.v === true]);
+      } else { A.push(['', '', '', '', '', '', '', false]); J.push(['', '', false]); }
+    }
+    await put(T.fx, 2, 1, A);
+    await put(T.fx, 2, 10, J);
+    try {
+      await batch([{ repeatCell: { range: { sheetId: sheetId(T.fx), startRowIndex: 1, endRowIndex: FIXED_ROWS + 1, startColumnIndex: 5, endColumnIndex: 7 },
+        cell: { userEnteredFormat: { numberFormat: { type: 'DATE', pattern: 'yyyy-mm' } } }, fields: 'userEnteredFormat.numberFormat' } }]);
+    } catch (e) { /* 서식은 없어도 돼요 */ }
+    const lc = meta.named.LIVING_COST;
+    if (lc && lc.sheet && d.budget !== undefined && d.budget !== null) await put(lc.sheet, lc.r, lc.c, [[Number(d.budget) || 0]]);
+    raw = null;
+    return { ok: true, rows: rows.length, fixed: fx.length };
+  }
+
+  return { run, setTransport, reset, readNamed, readForImport, mirror, isPg, SID,
+           _t: { serialOf, ymdOf, ymOf, ymShift, kindOf, tintOf, hex, A1, colA, colNum } };
 })();
 if (typeof module !== 'undefined') module.exports = SB;

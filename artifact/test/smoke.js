@@ -6,6 +6,7 @@ const page0 = fs.readFileSync(path.join(__dirname, '../dist/my-assets.html'), 'u
 const wrap = b => '<!doctype html><html><head><meta charset=utf8><meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover"><style>:root{padding-top:env(safe-area-inset-top);padding-bottom:env(safe-area-inset-bottom)}body{margin:0}[hidden]{display:none!important}</style></head><body>' + b + '</body></html>';
 fs.writeFileSync(OUT + '/page.html', wrap(page0));
 const fake = fs.readFileSync(path.join(__dirname, 'fake_sheets.js'), 'utf8').replace("'use strict';", '').replace(/module\.exports = (\{[^}]*\});/, 'window.FAKE = $1;');
+const fakeDb = fs.readFileSync(path.join(__dirname, 'fake_db.js'), 'utf8').replace("'use strict';", '').replace("if (typeof module !== 'undefined') module.exports = { makeDb };", 'window.FAKEDB = { makeDb };');
 const errs = [];
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
@@ -16,6 +17,7 @@ async function open(browser, mode, scheme = 'light') {
   page.on('console', m => { if (m.type() === 'error') errs.push(mode + ' console: ' + m.text()); });
   if (mode !== 'nomcp') {
     await page.addInitScript(fake);
+    await page.addInitScript(fakeDb);
     await page.addInitScript(m => {
       const book = window.FAKE.seed(window.FAKE.makeBook());
       window.BOOK = book;
@@ -25,7 +27,9 @@ async function open(browser, mode, scheme = 'light') {
         await new Promise(r => setTimeout(r, 30));
         return { payload: await tr(tool, JSON.parse(JSON.stringify(input))) };
       } };
-      window.claude = { use: name => Promise.resolve(name === 'mcp' ? mcp : null) };
+      const D = window.FAKEDB.makeDb();
+      window.DB = D;
+      window.claude = { use: name => Promise.resolve(name === 'mcp' ? mcp : name === 'db' ? D.db : null) };
     }, mode);
   }
   await page.goto('file://' + OUT + '/page.html');
@@ -45,15 +49,18 @@ async function open(browser, mode, scheme = 'light') {
   await page.click('button.save');
   await page.waitForSelector('#toast.in');
   console.log('toast:', await page.textContent('#toast'));
-  let row = await page.evaluate(() => { const b = window.BOOK; for (let r = 2; r < 40; r++) { const c = b.sheets['가계부'].cells.get(r + ',3'); if (c && c.v === '점심 테스트') return r; } return 0; });
-  console.log('added row', row);
+  let row = await page.evaluate(() => [...window.DB.docs.entries()].filter(([k, v]) => k.startsWith('tx/') && v.n === '점심 테스트').length);
+  console.log('added in db', row);
+  await sleep(5500);
+  row = await page.evaluate(() => { const b = window.BOOK; for (let r = 2; r < 40; r++) { const c = b.sheets['가계부'].cells.get(r + ',3'); if (c && c.v === '점심 테스트') return r; } return 0; });
+  console.log('mirrored to sheet row', row);
   // 매달 토글로 저장
   for (const k of ['1', '3', '5', '0', '0']) await page.click(`.pad-keys button[aria-label="${k}"]`);
   await page.click('button.toggle-pill.monthly');
   await page.fill('input.name', '헬스장');
   await page.click('button.save');
   await sleep(1200);
-  const fx = await page.evaluate(() => { const b = window.BOOK; for (let r = 2; r < 20; r++) { const c = b.sheets['고정지출'].cells.get(r + ',1'); if (c && c.v === '헬스장') return [r, b.sheets['고정지출'].cells.get(r + ',2').v]; } return null; });
+  const fx = await page.evaluate(() => [...window.DB.docs.entries()].filter(([k, v]) => k.startsWith('fixed/') && v.n === '헬스장').map(([k, v]) => v.c));
   console.log('fixed row', JSON.stringify(fx));
   // 가계부
   await page.click('#tabs button[data-tab="ledger"]');
@@ -72,8 +79,8 @@ async function open(browser, mode, scheme = 'light') {
   await sleep(400);
   await page.click('.sheet.in >> nth=-1 >> button.r');
   await sleep(1500);
-  row = await page.evaluate(() => { const b = window.BOOK; for (let r = 2; r < 40; r++) { const c = b.sheets['가계부'].cells.get(r + ',3'); if (c && c.v === '점심 테스트') return r; } return 0; });
-  console.log('after delete row', row, 'toast:', await page.textContent('#toast'));
+  row = await page.evaluate(() => [...window.DB.docs.entries()].filter(([k, v]) => k.startsWith('tx/') && v.n === '점심 테스트').length);
+  console.log('after delete in db', row, 'toast:', await page.textContent('#toast'));
   // 분석
   await page.click('#tabs button[data-tab="ana"]');
   await page.waitForSelector('.ana-sum', { timeout: 8000 });

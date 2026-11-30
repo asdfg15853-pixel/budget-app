@@ -5,7 +5,7 @@
 'use strict';
 
 const SHEET_URL = 'https://docs.google.com/spreadsheets/d/1opK41aXB8vl_7LGYoYTdYdV5QQHiGS3nxYsvmYzDAcQ/edit';
-const VERSION = '2.0.0';
+const VERSION = '2.1.0';
 const GS_SERVER = 'Google Sheets';
 
 const CAT_ICON = {
@@ -107,17 +107,28 @@ function errText(e) {
     case 'not_in_manifest': return '이 앱에서 Google Sheets 사용이 꺼져 있어요. 아래 버튼으로 허용해 주세요';
     case 'approval_required': case 'consent_required': return '시트를 쓰려면 허용이 필요해요. 다시 시도를 누르고 허용해 주세요';
     case 'blocked_by_policy': return '조직 설정 때문에 이 앱에서 Google Sheets를 쓸 수 없어요';
-    case 'not_granted': case 'capability_disabled': case 'capability_removed': return '이 화면에서는 시트에 연결할 수 없어요. Claude 앱이나 claude.ai에서 열어 주세요';
+    case 'not_granted': case 'capability_disabled': case 'capability_removed': return '이 화면에서는 앱 데이터에 연결할 수 없어요. Claude 앱이나 claude.ai에서 열어 주세요';
     case 'server_unavailable': case 'rate_limited': return '구글 시트가 잠시 응답하지 않아요. 잠시 뒤 다시 해 주세요';
     case 'tool_error': return '시트가 요청을 거절했어요: ' + String(e.message || '').slice(0, 120);
     case 'upstream_error': return '시트에 닿지 못했어요. 잠시 뒤 다시 해 주세요';
     case 'cancelled': return '요청이 취소됐어요';
+    case 'quota_exceeded': return '앱 저장 공간이 가득 찼어요. 오래된 내역을 정리해야 해요';
+    case 'resource_exhausted': return '요청이 너무 많아요. 잠시 뒤 다시 해 주세요';
+    case 'revoked': return '이 화면의 권한이 바뀌었어요. 앱을 다시 열어 주세요';
+    case 'unavailable': return '연결이 잠시 불안정해요. 다시 해 주세요';
+    case 'invalid_argument': return '저장하지 못했어요: ' + String(e.message || '').slice(0, 100);
     default: return (e && e.message) || '처리하지 못했어요';
   }
 }
+let dbP = null;
+function getDb() {
+  if (!dbP) dbP = (window.claude && typeof window.claude.use === 'function')
+    ? window.claude.use('db').catch(() => null) : Promise.resolve(null);
+  return dbP;
+}
 async function api(action, body = {}) {
   try {
-    return await SB.run(action, body);
+    return await (LDB.ACTIONS.has(action) ? LDB.run(action, body) : SB.run(action, body));
   } catch (e) {
     const err = new Error(errText(e));
     err.code = e && e.code;
@@ -273,17 +284,7 @@ function errBox() { return S.err ? h('div', { class: 'err' }, '불러오지 못�
 async function retryConnect() {
   S.conn = { state: 'wait' };
   render();
-  try {
-    await loadBoot();
-    lastLoad.boot = Date.now();
-    S.conn = { state: 'ok' }; S.err = null;
-    if (!S.add) resetAdd();
-    render();
-    autoLoad(S.tab, true);
-  } catch (e) {
-    if (!CONN_CODES.includes(e.code)) S.conn = { state: 'err', code: e.code || 'other', msg: e.message };
-    render();
-  }
+  await start();
 }
 async function openPermissions() {
   try {
@@ -296,6 +297,9 @@ function connHelp(c) {
   const st = c.state;
   if (st === 'wait') return { t: '구글 시트에 연결하는 중', d: '처음 열면 이 앱이 Google Sheets를 써도 될지 물어봐요. 허용을 누르면 바로 가계부가 열려요.', spin: true };
   if (st === 'nomcp') return { t: 'Claude 안에서 열어 주세요', d: '이 앱은 Claude의 Google Sheets 연결로 시트를 읽어요. Claude 데스크톱·모바일 앱이나 claude.ai에서 열면 돼요.' };
+  if (st === 'nodb') return { t: 'Claude 안에서 열어 주세요', d: '가계부는 이 앱의 저장소에 있어요. Claude 데스크톱·모바일 앱이나 claude.ai에서 열면 돼요.' };
+  if (st === 'import') return { t: '시트에 있는 가계부를 앱으로 옮기는 중' + (c.total ? ' (' + (c.done || 0) + '/' + c.total + ')' : ''),
+    d: '처음 한 번만 해요. 다 옮기면 그다음부터는 입력이 바로 저장돼요. 이 화면을 닫지 말아 주세요.', spin: true };
   return { t: '시트에 연결하지 못했어요', d: c.msg || '잠시 뒤 다시 시도해 주세요', retry: true, perm: c.code === 'not_in_manifest' };
 }
 function viewConnect() {
@@ -469,9 +473,9 @@ function viewAdd() {
     // 다음 새로고침 전까지 가계부·예산에 바로 보이게
     const L = S.boot && S.boot.ledger;
     if (L && L.month === item.d.slice(0, 7)) {
-      L.rows.push({ r: savedRow || 0, d: item.d, c: item.c, n: item.n, a: item.a, p: item.p, rc: item.rc, m: '앱 입력',
-                    g: A.kind, fv: isFixedCat(item.c) ? '고정' : '변동', pt: '', due: '', fx: false, ff: monthly });
-      L.rows.sort((p, q) => (p.d < q.d ? 1 : p.d > q.d ? -1 : (q.r - p.r)));
+      if (!L.rows.some(x => x.r === savedRow)) L.rows.push({ r: savedRow || 0, d: item.d, c: item.c, n: item.n, a: item.a, p: item.p, rc: item.rc, m: '앱 입력',
+                    g: A.kind, fv: isFixedCat(item.c) ? '고정' : '변동', pt: '', due: '', fx: false, ff: monthly, o: Date.now() });
+      L.rows.sort((p, q) => (p.d < q.d ? 1 : p.d > q.d ? -1 : ((q.o || 0) - (p.o || 0))));
       saveBootCache();
     }
     resetAdd(true);
@@ -1250,9 +1254,12 @@ function viewSettings() {
     startList('목표와 가정');
     T.items.forEach(it => {
       if (it.sec) { startList(it.sec); return; }
-      list.append(h(it.edit ? 'button' : 'div', { class: 'row' + (it.edit ? '' : ' ro'), onclick: it.edit ? () => editSetting(it) : null },
+      const isBudget = it.label === '한 달 생활비 예산';        // 예산은 가계부와 함께 앱 저장소에 있어요
+      const bAmt = S.boot && S.boot.budget ? S.boot.budget.amount : null;
+      const shown = isBudget && bAmt !== null ? Number(bAmt).toLocaleString('ko-KR') : it.d;
+      list.append(h(it.edit ? 'button' : 'div', { class: 'row' + (it.edit ? '' : ' ro'), onclick: it.edit ? () => (isBudget ? openBudget() : editSetting(it)) : null },
         h('div', { class: 'main' }, h('div', { class: 't1' }, it.label), it.desc ? h('div', { class: 't2' }, it.desc) : null),
-        h('div', { class: 'end num', style: { color: it.edit ? 'var(--blue)' : 'var(--label2)' } }, it.d || '–')));
+        h('div', { class: 'end num', style: { color: it.edit ? 'var(--blue)' : 'var(--label2)' } }, shown || '–')));
     });
   }
   out.push(h('div', { class: 'section-title' }, '앱'));
@@ -1264,6 +1271,7 @@ function viewSettings() {
     inst === 'installed' ? h('div', { class: 'row ro' }, h('div', { class: 'main' }, h('div', { class: 't1' }, '데스크톱 앱')), h('div', { class: 'end caption' }, '이 컴퓨터에 설치됨')) : null,
     h('a', { class: 'row', href: SHEET_URL, target: '_blank', rel: 'noopener', style: { color: 'inherit', textDecoration: 'none' } },
       h('div', { class: 'main' }, h('div', { class: 't1' }, '구글 시트 열기')), h('span', { class: 'chev' }, '›')),
+    syncRow(),
     h('button', { class: 'row', onclick: openPermissions },
       h('div', { class: 'main' }, h('div', { class: 't1' }, 'Google Sheets 연결 권한'), h('div', { class: 't2' }, '이 앱이 시트를 읽고 쓰도록 허용한 상태를 바꿔요')), h('span', { class: 'chev' }, '›')),
     h('button', { class: 'row', onclick: () => {
@@ -1271,8 +1279,36 @@ function viewSettings() {
       S.boot = null; S.ledger = null; S.dash = null; S.sheets = { hold: null, cash: null, set: null }; S.ana = null;
       SB.reset(); retryConnect();
     } }, h('div', { class: 'main' }, h('div', { class: 't1' }, '저장된 화면 지우고 새로 불러오기'))),
+    h('button', { class: 'row', onclick: reimportLedger },
+      h('div', { class: 'main' }, h('div', { class: 't1', style: { color: 'var(--red)' } }, '시트에서 가계부 다시 가져오기'),
+        h('div', { class: 't2' }, '앱의 가계부를 비우고 시트 내용으로 바꿔요'))),
     h('div', { class: 'row ro' }, h('div', { class: 'main' }, h('div', { class: 't1' }, '버전')), h('div', { class: 'end caption' }, VERSION))));
   return h('div', null, out);
+}
+
+/* 가계부 → 시트 옮겨 적기 상태 */
+function syncRow() {
+  const s = LDB.syncInfo;
+  const hm = t => { const d = new Date(t); return pad2(d.getHours()) + ':' + pad2(d.getMinutes()); };
+  const txt = s.state === 'busy' ? '옮기는 중…' : s.state === 'wait' ? '곧 옮겨요' : s.state === 'err' ? '실패 · 눌러서 다시' : s.at ? hm(s.at) + ' 반영됨' : '최신';
+  return h('button', { class: 'row', onclick: () => { LDB.runSync(); render(); } },
+    h('div', { class: 'main' }, h('div', { class: 't1' }, '구글 시트에 반영'),
+      h('div', { class: 't2' }, s.state === 'err' ? s.err : '가계부를 고치면 몇 초 뒤 시트에도 적어요 (대시보드 계산용)')),
+    h('div', { class: 'end caption' + (s.state === 'err' ? ' neg' : '') }, txt));
+}
+async function reimportLedger() {
+  if (!await askConfirm('다시 가져오기', '앱의 가계부·고정비를 모두 지우고 구글 시트의 가계부·고정지출 탭 내용으로 바꿀까요?\n시트에 아직 반영되지 않은 최근 입력은 사라져요.', '다시 가져오기')) return;
+  S.conn = { state: 'import' };
+  render();
+  try {
+    await LDB.reimport((d, t) => { S.conn = { state: 'import', done: d, total: t }; render(); });
+    S.conn = { state: 'ok' };
+    toast('시트에서 다시 가져왔어요');
+    refreshQuiet();
+  } catch (e) {
+    S.conn = { state: 'err', code: e.code || 'other', msg: errText(e) };
+    render();
+  }
 }
 
 /* 데스크톱 앱으로 설치 (Claude 데스크톱 앱에서만) */
@@ -1319,6 +1355,7 @@ function editSetting(it) {
     onRight: async () => {
       const g = get();
       await api('app_set', { sheet: 'set', cells: [{ r: it.r, c: 2, v: g.v, type: g.type }] });
+      if (/현대카드/.test(it.label)) { try { await LDB.refreshCardFromSheet(); } catch (e) { /* 다음에 다시 */ } }
       toast('저장했어요');
       lastLoad.set = 0; lastLoad.dash = 0;
       await loadSheet('set').catch(() => {});
@@ -1346,19 +1383,51 @@ function init() {
   initDesktop();
   window.addEventListener('online', flushOutbox);
   document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') LDB.flushSync();
     if (document.visibilityState === 'visible' && S.conn.state === 'ok') {
       if (S.tab === 'add' && S.add && !S.add.amt) { S.add.date = ymdOf(new Date()); }
       autoLoad(S.tab); flushOutbox();
     }
   });
 }
+let ldbStarted = false;
 async function start() {
-  const mcp = await getMcp();
-  if (!mcp) { S.conn = { state: 'nomcp' }; render(); return; }
+  const [db, mcp] = await Promise.all([getDb(), getMcp()]);
+  if (!db) { S.conn = { state: 'nodb' }; render(); return; }
+  if (!ldbStarted) { LDB.init(db, onLedgerChange); ldbStarted = true; }
+  try { await LDB.ready(); }
+  catch (e) { S.conn = { state: 'err', code: e.code || 'db', msg: '앱 저장소에 연결하지 못했어요. 잠시 뒤 다시 시도해 주세요' }; render(); return; }
+  if (await LDB.needsImport()) {
+    if (!mcp) { S.conn = { state: 'nomcp' }; render(); return; }
+    S.conn = { state: 'import' }; render();
+    try { await LDB.importFromSheet((d, t) => { S.conn = { state: 'import', done: d, total: t }; render(); }); }
+    catch (e) { S.conn = { state: 'err', code: e.code || 'other', msg: '시트에서 가계부를 가져오지 못했어요: ' + errText(e) }; render(); return; }
+  }
+  S.conn = { state: 'ok' };
   await autoLoad(S.tab, true);
   if (S.conn.state === 'ok') {
     if (S.tab !== 'add' && S.tab !== 'ledger' && !S.boot) autoLoad('add');
+    if (mcp) LDB.syncIfNeeded();
     flushOutbox();
   }
 }
+// 저장소가 바뀌면(이 기기·다른 기기·Claude) 가계부 화면을 바로 새로 그려요. 입력 중이면 끝난 뒤에
+let ldbTimer = null, pendingRender = false;
+const typing = () => { const a = document.activeElement; return !!a && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName) && $('#view').contains(a); };
+function onLedgerChange(kind) {
+  if (kind === 'sync') { if (S.tab === 'settings') render(); return; }
+  if (S.conn.state !== 'ok') return;
+  clearTimeout(ldbTimer);
+  ldbTimer = setTimeout(async () => {
+    try {
+      const want = S.tab === 'ledger' && S.ledger ? S.ledger.month : undefined;
+      const j = await LDB.run('app_boot', { month: want });
+      S.boot = j; S.ledger = j.ledger; S.month = j.ledger.month; saveBootCache();
+      if (S.ana && S.ana.rows) { S.ana.at = 0; await loadAnalysis(true).catch(() => {}); S.busy = {}; }
+      if (!['add', 'ledger', 'ana', 'settings'].includes(S.tab)) return;
+      if (typing()) pendingRender = true; else render();
+    } catch (e) { /* 다음 변경 때 다시 */ }
+  }, 150);
+}
+document.addEventListener('focusout', () => setTimeout(() => { if (pendingRender && !typing()) { pendingRender = false; render(); } }, 0));
 init();
